@@ -248,9 +248,17 @@ async function main() {
     delete environment.OPENCODE_SERVER_PASSWORD
     delete environment.OPENCODE_SERVER_USERNAME
     environment.OPENCODE_CONFIG = configPath
+    // v1 installs its matching plugin SDK on first boot. Keep npm outside the MCP readiness deadline.
+    const version = probe.stdout.trim()
+    assert.match(version, /^1\.\d+\.\d+$/)
+    const configDir = join(environment.XDG_CONFIG_HOME, "opencode")
+    execFileSync("npm", [
+      "--prefix", configDir, "install", "--save-exact", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund",
+      `@opencode-ai/plugin@${version}`,
+    ], { stdio: "inherit", timeout: 120_000 })
     const startServer = () => {
       const child = spawn(process.env.OPENCODE_BIN || "opencode", [
-        "serve", "--hostname", "127.0.0.1", "--port", String(port),
+        "serve", "--print-logs", "--hostname", "127.0.0.1", "--port", String(port),
       ], {
         cwd: serverRoot,
         env: environment,
