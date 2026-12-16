@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.8.0...v0.9.0) (2026-12-16)
+
+
+### Features
+
+* **indexing:** defer initial builds until first query and limit concurrency across hosts ([cfdb6eb](https://github.com/jeffusion/opencode-codegraph-bridge/commit/cfdb6eb16addd61fd88aba896e4a60d0471161a2))
+
 ## [0.8.0](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.7.2...v0.8.0) (2026-10-14)
 
 
