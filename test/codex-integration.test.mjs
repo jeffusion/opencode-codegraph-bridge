@@ -5,11 +5,11 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { installCodex, PLUGIN_ID } from "../src/codex-plugin.js"
-import { isReadyStatus, readStatus, resolveRuntime, LOCK_NAME } from "../src/internal.js"
-import { absent, descendants, fixture, gone, initialize, repository, rpc, until } from "./codex-test-support.mjs"
+import { isReadyStatus, mcpConfig, readStatus, resolveRuntime, LOCK_NAME } from "../src/internal.js"
+import { absent, delay, descendants, fixture, gone, initialize, repository, rpc, until } from "./codex-test-support.mjs"
 
 const execute = promisify(execFile)
 const runtime = resolveRuntime()
@@ -76,6 +76,7 @@ test("CLI MCP: worktree 冷启动返回初始化提示，同一连接恢复 expl
   const client = start(root)
   try {
     await initialize(client, root)
+    assert.equal(await absent(join(root, ".codegraph")), true, "initialize + tools/list 不得创建索引")
     for (const arguments_ of [{ query: "CodexBridgeInitialSymbol", projectPath: root }, { query: "CodexBridgeInitialSymbol" }]) {
       const pending = await client.request("tools/call", { name: "codegraph_explore", arguments: arguments_ })
       assert.notEqual(pending.isError, true)
@@ -104,10 +105,90 @@ for (const mode of ["SIGTERM", "SIGINT"]) test(`CLI MCP: ${mode} 只发给 leade
   const client = start(root)
   try {
     await initialize(client, root)
-    await until(async () => (await descendants(client.child.pid)).length >= 3 || !(await absent(join(root, ".codegraph", LOCK_NAME))), "no worker/lock observed", 15_000)
+    assert.equal(await absent(join(root, ".codegraph")), true, "initialize + tools/list 不得创建索引")
+    const trigger = await client.request("tools/call", { name: "codegraph_explore", arguments: { query: "CodexBridgeInitialSymbol", projectPath: root } })
+    assert.notEqual(trigger.isError, true)
+    assert.ok(trigger.content.some((item) => item.text?.includes("still initializing") && item.text.includes("retry CodeGraph later in this session")))
+    await until(async () => !(await absent(join(root, ".codegraph", LOCK_NAME))), "no real initialization lock observed", 15_000)
     const owned = (await descendants(client.child.pid)).map((row) => row.pid)
     await shutdown(client, root, mode, owned)
   } finally { await client.cleanup() }
+}))
+
+test("OpenCode + Codex: 两个真实索引占满时不启动第三个 worker，取消排队后同连接恢复", { skip: linux, timeout: 120_000 }, async (t) => fixture(async (tmp) => {
+  const home = join(tmp, "home")
+  await mkdir(home)
+  const clients = []
+  const roots = []
+  const held = new Set()
+  const query = { name: "codegraph_explore", arguments: { query: "runInitializationWorker" } }
+  async function worker(i) {
+    for (const { pid } of await descendants(clients[i].child.pid)) {
+      const args = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")
+      if (args.split("\0").includes(runtime.workerPath)) return pid
+    }
+  }
+  try {
+    for (let i = 0; i < 4; i++) {
+      const root = join(tmp, `repo-${i}`)
+      await execute("git", ["init", "--quiet", root])
+      await cp(resolve("src"), join(root, "src"), { recursive: true })
+      roots.push(root)
+      const [cmd, ...args] = mcpConfig(runtime, root).command
+      const client = i % 2 ? start(root, false, { HOME: home }) : rpc(cmd, args, {
+        cwd: root, env: { ...process.env, HOME: home, CODEGRAPH_DIR: ".codegraph", CODEGRAPH_NO_DOWNLOAD: "1", CODEGRAPH_NO_DAEMON: "1" },
+      })
+      clients.push(client)
+      await initialize(client, root)
+    }
+    for (const [i, client] of clients.entries()) {
+      assert.equal(await absent(join(roots[i], ".codegraph")), true)
+      const result = await client.request("tools/call", query)
+      assert.match(result.content[0].text, /still initializing/)
+      if (i < 2) {
+        // Hold real workers before publication so contention is deterministic.
+        await until(async () => {
+          if (await absent(join(roots[i], ".codegraph", LOCK_NAME))) return false
+          const pid = await worker(i)
+          if (!pid) return false
+          process.kill(pid, "SIGSTOP")
+          held.add(pid)
+          return true
+        }, `worker ${i} did not start`, 10_000)
+      }
+    }
+    for (const i of [2, 3]) {
+      assert.deepEqual(await clients[i].request("ping", {}), {})
+      assert.equal(await worker(i), undefined)
+      assert.equal(await absent(join(roots[i], ".codegraph")), true)
+    }
+    t.diagnostic(`OpenCode + Codex workers=${[...held].join(",")}; queued=2`)
+    await shutdown(clients[3], roots[3], "EOF", (await descendants(clients[3].child.pid)).map(row => row.pid))
+    const orphaned = (await descendants(clients[0].child.pid)).map(row => row.pid)
+    clients[0].child.kill("SIGKILL")
+    await until(() => clients[0].child.signalCode === "SIGKILL", "launcher did not exit")
+    // The paused worker still owns the slot across two admission retries.
+    await delay(1_100)
+    assert.equal(await worker(2), undefined)
+    assert.equal(await absent(join(roots[2], ".codegraph")), true)
+    for (const pid of held) process.kill(pid, "SIGCONT")
+    held.clear()
+    await until(() => gone(orphaned), "orphan worker or MCP did not exit")
+    assert.equal(await absent(join(roots[0], ".codegraph", LOCK_NAME)), true)
+    const live = clients.slice(1, 3)
+    await Promise.all(live.map(async (client, i) => {
+      await until(async () => {
+        const result = await client.request("tools/call", query)
+        return result.content.some(item => item.text?.includes("src/internal.js") && item.text.includes("function runInitializationWorker"))
+      }, `repo-${i + 1} could not query the published index`, 60_000)
+    }))
+    assert.equal(await absent(join(roots[3], ".codegraph")), true)
+    await Promise.all(live.map(async (client, i) =>
+      shutdown(client, roots[i + 1], "EOF", (await descendants(client.child.pid)).map(row => row.pid))))
+  } finally {
+    for (const pid of held) { try { process.kill(pid, "SIGCONT") } catch {} }
+    await Promise.all(clients.map(client => client.cleanup()))
+  }
 }))
 
 test("CLI MCP: 初始化锁失败后，外部发布健康索引，同一连接重试恢复", { skip: linux, timeout: 120_000 }, async () => fixture(async (tmp) => {

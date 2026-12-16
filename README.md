@@ -15,7 +15,7 @@ CodeGraph can answer structural questions that plain text search cannot, but its
 ## Features
 
 - Registers the CodeGraph MCP server only when the corresponding v1 or v2 MCP entry is not already configured.
-- Builds the first index in the background, so MCP registration does not wait for indexing.
+- Builds the first index on demand. Opening a worktree or listing MCP tools does not start a build.
 - After successfully injecting the MCP server for a safe Git root, registers session-context guidance using `experimental.chat.system.transform` in v1 and `ctx.session.hook('context')` in v2; the guidance recommends CodeGraph when its tools are available.
 - Uses the installed `@colbymchenry/codegraph` dependency (`^1.6.0`), not a global `codegraph` command.
 
@@ -97,7 +97,7 @@ The v1 and v2 plugin configuration formats are not interchangeable. No manual `n
 
 ## Usage
 
-After the index is ready, ask normal structural questions, for example:
+Ask normal structural questions, for example:
 
 > Where is authentication middleware registered, and which routes does it protect?
 
@@ -108,7 +108,8 @@ If CodeGraph is unavailable or its result is insufficient, OpenCode can still us
 ## How it works
 
 1. For a safe Git root, the plugin injects a local CodeGraph MCP server only if one is not already configured, then registers session-context guidance using `experimental.chat.system.transform` in v1 or `ctx.session.hook('context')` in v2. The guidance recommends CodeGraph when its tools are available; registering it does not wait for a healthy index.
-2. A separate Node worker checks the project and builds the first index in the background when needed.
+2. The first CodeGraph call for the current project uses a healthy index immediately or starts a background build if no index exists. While queued or building, use file search and retry on the same connection. Queries targeting other projects do not trigger a local build.
+   OpenCode and Codex sharing a home directory run at most two initial indexing workers at once. Closing a connection cancels its queued work. The concurrency locks in `~/.cache/opencode-codegraph-bridge/` store no source code. Each worktree keeps its own index.
 3. The CodeGraph MCP server watches later file changes.
 
 The MCP configuration key differs by OpenCode format: v1 uses `mcp.codegraph` and its `enabled` flag; v2 uses `mcp.servers.codegraph` and its `disabled` flag. For example, a disabled v1 entry is `"mcp": { "codegraph": { "enabled": false } }`; the v2 equivalent is `"mcp": { "servers": { "codegraph": { "disabled": true } } }`. An existing entry, including a disabled one, is never replaced; that configuration owns its own lifecycle.

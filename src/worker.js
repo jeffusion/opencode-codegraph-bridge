@@ -1,5 +1,6 @@
 import { existsSync, linkSync, lstatSync, mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { tryLock } from "./index-slot.js"
 import {
   LOCK_NAME,
   acquireInitLock,
@@ -13,6 +14,8 @@ import {
 
 const root = process.argv[2]
 const hostPid = Number(process.argv[3]) || process.ppid
+const slot = Number(process.argv[4])
+let lease
 const WAIT_MS = 30_000
 const POLL_MS = 1_000
 let abortController = new AbortController()
@@ -33,6 +36,7 @@ process.on("SIGTERM", () => {
 process.on("SIGINT", () => {
   requestStop()
 })
+process.once("disconnect", requestStop)
 
 function output(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`)
@@ -94,6 +98,9 @@ async function main() {
   }
   let runtime
   try {
+    if (slot !== 0 && slot !== 1) throw new Error("缺少有效索引名额")
+    lease = tryLock(slot, "worker")
+    if (!lease) throw new Error("索引名额已被占用")
     runtime = resolveRuntime()
     const beforeSafety = inspectCodeGraphData(root)
     if (!beforeSafety.ok) {
@@ -106,7 +113,7 @@ async function main() {
       process.exitCode = 2
       return
     }
-    const before = await readStatus(runtime, root)
+    const before = await readStatus(runtime, root, undefined, abortController.signal)
     if (stopping || !parentAlive()) {
       output({ success: false, message: "OpenCode 宿主已退出" })
       process.exitCode = 2
@@ -158,7 +165,7 @@ async function main() {
         process.exitCode = 1
         return
       }
-      const after = await readStatus(runtime, root)
+      const after = await readStatus(runtime, root, undefined, abortController.signal)
       if (stopping || !parentAlive()) {
         output({ success: false, message: "OpenCode 宿主已退出" })
         process.exitCode = 2
@@ -179,13 +186,10 @@ async function main() {
         return
       }
       // CodeGraph.open() can heal bulk-load structures, even during a concurrent
-      // first index. Keep Codex readers away from the writer's database until
-      // indexing and verification finish. OpenCode retains its original path.
-      if (process.env.CODEGRAPH_BRIDGE_STAGE_INIT === "1") {
-        staging = mkdtempSync(join(root, ".codegraph-bridge-init-"))
-        activeStaging = staging
-        process.env.CODEGRAPH_DIR = staging.slice(root.length + 1)
-      }
+      // first index. Publish only after verification, for both hosts.
+      staging = mkdtempSync(join(root, ".codegraph-bridge-init-"))
+      activeStaging = staging
+      process.env.CODEGRAPH_DIR = staging.slice(root.length + 1)
       const sdk = await import("@colbymchenry/codegraph")
       // npm-sdk.js re-exports the platform CommonJS bundle. Depending on the
       // host's CJS/ESM interop, its default is either the class or that bundle.
@@ -206,14 +210,14 @@ async function main() {
         process.exitCode = 1
         return
       }
-      const finalStatus = await readStatus(runtime, root)
+      const finalStatus = await readStatus(runtime, root, undefined, abortController.signal)
       if (stopping || !parentAlive()) {
         output({ success: false, message: "OpenCode 宿主已退出，后台索引已终止" })
         process.exitCode = 2
         return
       }
       const ready = finalStatus.ok && isReadyStatus(finalStatus.status, root, true)
-      if (staging && ready) {
+      if (ready) {
         graph.destroy()
         graph = null
         activeGraph = null
@@ -255,6 +259,9 @@ main().catch((error) => {
   output({ success: false, message: message(error) })
   process.exitCode = 1
 }).finally(() => {
+  lease?.close()
+  process.removeListener("disconnect", requestStop)
+  if (process.connected) process.disconnect()
   clearInterval(parentWatch)
   if (forceExitTimer) clearTimeout(forceExitTimer)
 })

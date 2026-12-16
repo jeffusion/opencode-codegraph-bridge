@@ -10,7 +10,7 @@ import { createRequire } from "node:module"
 import { resolveCodexProjectRoot } from "../src/project.mjs"
 import { contextForEvent, runHook } from "../src/codex-hook.mjs"
 import { CODEX_PROMPT } from "../src/guidance.mjs"
-import { createCodexIndexingGate, createCodexOutputFramer } from "../src/codex-indexing.mjs"
+import { createIndexingGate, createOutputFramer } from "../src/indexing.mjs"
 import { installCodex, packageCodex, pluginFiles, PLUGIN_ID } from "../src/codex-plugin.js"
 import { absent, descendants, gone, rpc, until } from "./codex-test-support.mjs"
 
@@ -112,6 +112,33 @@ test("Hook 只为受支持事件与安全 Git cwd 输出 additionalContext", asy
   }
 }))
 
+test("按需索引：握手、通知、未知工具、无效 ID 和跨项目查询均不触发，本项目只启动一次", async () => temporary(async (tmp) => {
+  const root = await git(join(tmp, "repo"))
+  const other = await git(join(tmp, "other"))
+  const state = { phase: "idle" }
+  let starts = 0
+  let forwarded = ""
+  const gate = createIndexingGate(root, state, { write() {} }, null, () => {
+    starts++
+    state.phase = "initializing"
+  })
+  gate.on("data", chunk => { forwarded += chunk })
+  const call = { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "codegraph_explore", arguments: { query: "index" } } }
+  const pass = [
+    { ...call, method: "initialize" }, { ...call, method: "tools/list" }, { ...call, method: "ping" },
+    { ...call, id: undefined }, { ...call, id: null }, { ...call, jsonrpc: undefined },
+    { ...call, params: { name: "codegraph_unknown" } },
+    { ...call, params: { ...call.params, arguments: { query: "index", projectPath: other } } },
+  ].map(request => JSON.stringify(request) + "\n").join("")
+  await new Promise(done => gate.write(pass, done))
+  assert.equal(forwarded, pass)
+  assert.equal(starts, 0)
+  gate.end(`${JSON.stringify(call)}\n${JSON.stringify({ ...call, id: 1 })}\n`)
+  await new Promise(done => gate.on("end", done))
+  assert.equal(starts, 1)
+  assert.equal(forwarded, pass)
+}))
+
 test("Codex 初始化门禁：分块 UTF-8、并发请求、跨项目与失败状态", async () => temporary(async (tmp) => {
   const root = await git(join(tmp, "项目"))
   const nested = join(root, "nested")
@@ -120,7 +147,7 @@ test("Codex 初始化门禁：分块 UTF-8、并发请求、跨项目与失败�
   const state = { phase: "initializing" }
   let forwarded = ""
   let replies = ""
-  const gate = createCodexIndexingGate(root, state, { write: (text) => { replies += text } })
+  const gate = createIndexingGate(root, state, { write: (text) => { replies += text } })
   gate.on("data", (chunk) => { forwarded += chunk })
   const request = (id, projectPath) => ({ jsonrpc: "2.0", id, method: "tools/call", params: {
     name: "codegraph_explore", arguments: { query: "符号", ...(projectPath === undefined ? {} : { projectPath }) },
@@ -154,9 +181,9 @@ test("Codex 门禁回复不会插入分块的上游 JSON 中间", async () => te
   const root = await git(join(tmp, "repo"))
   let output = ""
   const destination = { write: (text) => { output += text } }
-  const frames = createCodexOutputFramer()
+  const frames = createOutputFramer()
   frames.on("data", (chunk) => destination.write(chunk))
-  const gate = createCodexIndexingGate(root, { phase: "initializing" }, destination)
+  const gate = createIndexingGate(root, { phase: "initializing" }, destination)
   gate.resume()
   const upstream = JSON.stringify({ jsonrpc: "2.0", id: "other", result: { content: [{ type: "text", text: "分块响应" }] } })
   const bytes = Buffer.from(`${upstream}\n`)
@@ -179,7 +206,7 @@ test("Codex 等锁失败后，另一会话发布索引可在同一连接恢复",
   let checks = 0
   let replies = ""
   let forwarded = ""
-  const gate = createCodexIndexingGate(root, state, { write: (text) => { replies += text } }, async () => { checks++; return ready })
+  const gate = createIndexingGate(root, state, { write: (text) => { replies += text } }, async () => { checks++; return ready })
   gate.on("data", (chunk) => { forwarded += chunk })
   const request = (id) => `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "codegraph_explore", arguments: { projectPath: root } } })}\n`
   await new Promise((done) => gate.write(request(1), done))

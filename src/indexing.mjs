@@ -26,23 +26,25 @@ function lineStream(onLine) {
 }
 
 /** Emit upstream responses atomically so local replies cannot split their JSON. */
-export function createCodexOutputFramer() {
+export function createOutputFramer() {
   return lineStream((line, stream) => { stream.push(`${line}\n`) })
 }
 
+const tools = new Set(["explore", "search", "callers", "callees", "impact", "node", "status", "files"].map(name => `codegraph_${name}`))
+
 /** Keep cold-start queries away from the unpublished database, without delaying the MCP handshake. */
-export function createCodexIndexingGate(root, state, output, recover = async () => false) {
+export function createIndexingGate(root, state, output, recover, start) {
   return lineStream(async (line, stream) => {
     let request
     try { request = JSON.parse(line) } catch { stream.push(`${line}\n`); return }
     const target = request?.params?.arguments?.projectPath
-    const managed = state.phase !== "ready" && request?.method === "tools/call" &&
-      typeof request.params?.name === "string" && request.params.name.startsWith("codegraph_") &&
-      (target === undefined || (typeof target === "string" && resolveCodexProjectRoot(target).root === root))
-    if (!managed || request.id === undefined) { stream.push(`${line}\n`); return }
-    // Another session may have published the index after this worker timed out
-    // waiting for its lock. Retry only readiness verification, never indexing.
-    if (state.phase === "failed" && await recover()) state.phase = "ready"
+    const managed = state.phase !== "ready" && request?.jsonrpc === "2.0" && request.method === "tools/call" &&
+      (typeof request.id === "string" || Number.isInteger(request.id)) && tools.has(request.params?.name) &&
+      (target === undefined || target === root || (typeof target === "string" && resolveCodexProjectRoot(target).root === root))
+    if (!managed) { stream.push(`${line}\n`); return }
+    if (state.phase === "idle") await start()
+    // After a failure another session may have published the index.
+    else if (state.phase === "failed" && await recover?.()) state.phase = "ready"
     if (state.phase === "ready") { stream.push(`${line}\n`); return }
     const text = state.phase === "failed"
       ? `CodeGraph automatic initialization failed for ${root}: ${state.message}. Use built-in file-reading and search tools for now; fix the initialization failure before retrying.`

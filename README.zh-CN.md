@@ -15,7 +15,7 @@ CodeGraph 能回答纯文本搜索难以回答的代码结构问题，但需要�
 ## 功能
 
 - 仅当对应的 v1 或 v2 MCP 配置尚不存在时注册 CodeGraph MCP 服务。
-- 后台建立首次索引，MCP 注册不会等待索引完成。
+- 首次查询当前项目时才按需建立索引。仅打开 worktree 或列出 MCP 工具不会触发建库。
 - 为安全的 Git 根成功注入 MCP 服务后注册 session context 提示：v1 使用 `experimental.chat.system.transform`，v2 使用 `ctx.session.hook('context')`；提示建议在 CodeGraph 工具可用时使用它。
 - 使用本包安装的 `@colbymchenry/codegraph` 依赖（`^1.6.0`），不依赖全局 `codegraph` 命令。
 
@@ -97,7 +97,7 @@ v1 与 v2 插件配置格式不可互换。不需要手工执行 `npm install`�
 
 ## 使用方式
 
-索引就绪后，直接提出结构化问题，例如：
+直接提出结构化问题，例如：
 
 > 认证中间件在哪里注册，它保护了哪些路由？
 
@@ -108,7 +108,8 @@ v1 与 v2 插件配置格式不可互换。不需要手工执行 `npm install`�
 ## 工作方式
 
 1. 对于安全的 Git 根，插件仅在尚无对应 MCP 配置时注入本地 CodeGraph MCP 服务，然后注册 session context 提示：v1 使用 `experimental.chat.system.transform`，v2 使用 `ctx.session.hook('context')`。提示建议在 CodeGraph 工具可用时使用它；注册提示不会等待健康索引就绪。
-2. 独立 Node worker 按需检查项目，并在后台建立首次索引。
+2. 首次调用当前项目的 CodeGraph 工具时，已有健康索引直接使用；没有索引时，独立 Node worker 在后台建库。排队或构建期间可先用文件搜索，稍后在同一连接重试，无需重启。指定其他项目的查询不会触发当前项目建库。
+   同一用户主目录下，OpenCode 和 Codex 合计最多同时启动两个首次索引 worker。其余请求等待空位，关闭连接会取消排队。并发锁位于 `~/.cache/opencode-codegraph-bridge/`，不保存源码。每个 worktree 保留独立索引。
 3. 后续文件变化由 CodeGraph MCP 服务监视。
 
 MCP 配置键因 OpenCode 格式而异：v1 使用 `mcp.codegraph` 和 `enabled` 标记；v2 使用 `mcp.servers.codegraph` 和 `disabled` 标记。例如，禁用的 v1 配置为 `"mcp": { "codegraph": { "enabled": false } }`；对应的 v2 配置为 `"mcp": { "servers": { "codegraph": { "disabled": true } } }`。已有 MCP 配置（包括已禁用的条目）绝不会被覆盖，该配置自行管理其生命周期。
