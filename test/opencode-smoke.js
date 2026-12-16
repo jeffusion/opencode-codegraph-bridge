@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { mcpConfig, readStatus, resolveRuntime } from "../src/internal.js"
+import { absent } from "./codex-test-support.mjs"
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const REQUEST_TIMEOUT_MS = 5_000
@@ -335,6 +336,9 @@ async function main() {
     server = startServer()
     await assertMcpApiContext(firstRoot)
     await assertMcpApiContext(secondRoot)
+    for (const projectRoot of [firstRoot, secondRoot]) {
+      assert.equal(await absent(join(projectRoot, ".codegraph")), true, `真实宿主连接后未探测前不得创建 .codegraph：${projectRoot}`)
+    }
     const configResponses = await Promise.all([firstRoot, secondRoot].map((projectRoot) =>
       fetch(`http://127.0.0.1:${port}/api/config`, {
         headers: {
@@ -386,6 +390,10 @@ async function main() {
     server = startServer()
     await assertMcpApiContext(firstRoot)
     await assertMcpApiContext(secondRoot)
+    assert.equal((await lstat(linkedData)).isSymbolicLink(), true, "真实宿主连接后 .codegraph 仍必须是符号链接")
+    assert.equal(resolve(await readlink(linkedData)), resolve(externalData), "真实宿主连接后 .codegraph 仍必须指向外部目录")
+    assert.deepEqual(await directorySnapshot(externalData), outsideSnapshot,
+      "真实宿主连接后未探测前不得写入符号链接外部数据目录")
     await probeProject(command, mcpEnvironment, secondRoot)
     assert.deepEqual(await directorySnapshot(externalData), outsideSnapshot,
       "OpenCode 进程运行期间不得修改符号链接外部数据目录")

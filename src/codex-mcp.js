@@ -1,9 +1,6 @@
 import { spawn } from "node:child_process"
-import { existsSync } from "node:fs"
-import { join } from "node:path"
 import { resolveCodexProjectRoot } from "./project.mjs"
-import { inspectCodeGraphData, isReadyStatus, LOCK_NAME, readStatus, resolveRuntime } from "./internal.js"
-import { createCodexIndexingGate, createCodexOutputFramer } from "./codex-indexing.mjs"
+import { inspectCodeGraphData, resolveRuntime } from "./internal.js"
 import { runCodexAutoUpdate } from "./codex-auto-update.mjs"
 
 /** Run the platform Node, not the Node/Bun that happened to launch npm. */
@@ -21,21 +18,8 @@ export async function runCodexMcp(options = {}) {
     log: (message) => diagnostic.write(`[opencode-codegraph-bridge] ${message}\n`) })
   return new Promise((resolveResult, reject) => {
     const child = spawn(runtime.nodePath, ["--liftoff-only", "--disable-warning=ExperimentalWarning", runtime.launcherPath], {
-      cwd: project.root, env: { ...process.env, ...options.env, CODEGRAPH_NO_DOWNLOAD: "1", CODEGRAPH_BRIDGE_STAGE_INIT: "1" }, shell: false,
-      detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe", "ipc"],
-    })
-    const state = { phase: "initializing" }
-    const gate = createCodexIndexingGate(project.root, state, output, async () => {
-      const current = inspectCodeGraphData(project.root)
-      if (!current.ok || !existsSync(current.dbPath) || existsSync(join(current.dataDir, LOCK_NAME))) return false
-      const status = await readStatus(runtime, project.root, 5_000)
-      return status.ok && isReadyStatus(status.status, project.root)
-    })
-    const frames = createCodexOutputFramer()
-    child.on("message", (message) => {
-      if (message?.type !== "codegraph-bridge-initialization") return
-      state.phase = message.success ? "ready" : "failed"
-      state.message = message.message
+      cwd: project.root, env: { ...process.env, ...options.env, CODEGRAPH_NO_DOWNLOAD: "1" }, shell: false,
+      detached: process.platform !== "win32", stdio: "pipe",
     })
     let stopping = false
     let timer
@@ -51,11 +35,10 @@ export async function runCodexMcp(options = {}) {
       stopping = true
       updateController.abort()
       stopCode = code
-      input.unpipe(gate)
-      gate.unpipe(child.stdin)
-      gate.destroy()
+      input.unpipe(child.stdin)
       child.stdin.end()
-      kill(signal)
+      // Windows signals terminate immediately. Let EOF drain the launcher's worker first.
+      if (process.platform !== "win32") kill(signal)
       timer = setTimeout(() => kill("SIGKILL"), 8_000)
     }
     const onTerm = () => stop("SIGTERM", 143)
@@ -66,13 +49,11 @@ export async function runCodexMcp(options = {}) {
     process.on("SIGINT", onInt)
     input.once("end", onEnd)
     input.once("error", onEnd)
-    gate.once("error", onEnd)
-    frames.once("error", onEnd)
     output.once("error", onOutputError)
     child.stdin.on("error", () => {})
-    child.stdout.pipe(frames).pipe(output, { end: false })
+    child.stdout.pipe(output, { end: false })
     child.stderr.pipe(diagnostic, { end: false })
-    input.pipe(gate).pipe(child.stdin)
+    input.pipe(child.stdin)
     if (input.readableEnded) stop()
     const cleanup = async () => {
       updateController.abort()
@@ -87,10 +68,7 @@ export async function runCodexMcp(options = {}) {
         kill("SIGKILL")
       }
       clearTimeout(timer)
-      input.unpipe(gate)
-      gate.destroy()
-      frames.unpipe(output)
-      frames.destroy()
+      input.unpipe(child.stdin)
       input.removeListener("end", onEnd)
       input.removeListener("error", onEnd)
       output.removeListener("error", onOutputError)

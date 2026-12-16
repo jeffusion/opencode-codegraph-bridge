@@ -14,7 +14,6 @@ const LOCK_NAME = ".opencode-codegraph-auto.init.lock"
 const MAX_OUTPUT = 16 * 1024
 const STATUS_TIMEOUT_MS = 20_000
 const WORKER_TIMEOUT_MS = 10 * 60_000
-const CHILD_KILL_GRACE_MS = 3_000
 
 /** @typedef {{ enabled?: boolean }} CodeGraphBridgeOptions */
 /** @typedef {{ nodePath: string, cliPath: string, workerPath: string, launcherPath: string }} Runtime */
@@ -108,14 +107,16 @@ export function isReadyStatus(status, expectedRoot, workerSucceeded = true) {
  * @param {Runtime} runtime
  * @param {string} root
  * @param {number} [timeoutMs]
+ * @param {AbortSignal} [signal]
  */
-export function readStatus(runtime, root, timeoutMs = STATUS_TIMEOUT_MS) {
+export function readStatus(runtime, root, timeoutMs = STATUS_TIMEOUT_MS, signal) {
   const safety = inspectCodeGraphData(root)
   if (!safety.ok) return Promise.resolve({ status: null, ok: false, diagnostic: safety.reason })
   return runChild(runtime.nodePath, ["--liftoff-only", "--disable-warning=ExperimentalWarning", runtime.cliPath, "status", root, "--json"], {
     cwd: root,
     env: childEnv(),
     timeoutMs,
+    signal,
   }).then((result) => {
     const status = parseJsonOutput(result.stdout)
     return {
@@ -138,14 +139,6 @@ export function parseJsonOutput(stdout) {
     }
   }
   return null
-}
-
-/** @param {Runtime} runtime @param {string} root @param {number} [hostPid] */
-export function workerCommand(runtime, root, hostPid = process.pid) {
-  return {
-    command: runtime.nodePath,
-    args: ["--liftoff-only", "--disable-warning=ExperimentalWarning", runtime.workerPath, root, String(hostPid)],
-  }
 }
 
 /** @param {Runtime} runtime @param {string} root */
@@ -212,7 +205,7 @@ function childEnv() {
   return { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }
 }
 
-/** @param {string} command @param {string[]} args @param {{cwd: string, env: Record<string, string | undefined>, timeoutMs: number}} options */
+/** @param {string} command @param {string[]} args @param {{cwd: string, env: Record<string, string | undefined>, timeoutMs: number, signal?: AbortSignal, ipc?: boolean}} options */
 function runChild(command, args, options) {
   return new Promise((resolveResult) => {
     let stdout = ""
@@ -227,15 +220,24 @@ function runChild(command, args, options) {
       settled = true
       if (timer) clearTimeout(timer)
       if (graceTimer) clearTimeout(graceTimer)
+      options.signal?.removeEventListener("abort", terminate)
       resolveResult({ ...result, stdout, stderr })
     }
     let child
+    const terminate = () => {
+      if (graceTimer) return
+      if (child.connected) child.disconnect()
+      else child.kill("SIGTERM")
+      graceTimer = setTimeout(() => {
+        if (!settled) child.kill("SIGKILL")
+      }, options.ipc ? 6_000 : 3_000)
+    }
     try {
       child = spawn(command, args, {
         cwd: options.cwd,
         env: options.env,
         shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: options.ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       })
     } catch (error) {
       finish({ code: null, error })
@@ -250,12 +252,11 @@ function runChild(command, args, options) {
     collect(child.stderr, "stderr")
     child.once("error", (error) => finish({ code: null, error }))
     child.once("close", (code, signal) => finish({ code, signal, error: timeoutError }))
+    options.signal?.addEventListener("abort", terminate, { once: true })
+    if (options.signal?.aborted) terminate()
     timer = setTimeout(() => {
       timeoutError = new Error(`子进程超时（${options.timeoutMs}ms）`)
-      child.kill("SIGTERM")
-      graceTimer = setTimeout(() => {
-        if (!settled) child.kill("SIGKILL")
-      }, CHILD_KILL_GRACE_MS)
+      terminate()
     }, options.timeoutMs)
   })
 }
@@ -332,13 +333,15 @@ export function createCodeGraphPlugin(options = {}, dependencies = {}) {
   }
 }
 
-/** @param {Runtime} runtime @param {string} root @param {number} [hostPid] */
-export function runInitializationWorker(runtime, root, hostPid = process.pid) {
-  const { command, args } = workerCommand(runtime, root, hostPid)
-  return runChild(command, args, {
+/** @param {Runtime} runtime @param {string} root @param {AbortSignal} signal @param {number} slot */
+export function runInitializationWorker(runtime, root, signal, slot) {
+  const args = ["--liftoff-only", "--disable-warning=ExperimentalWarning", runtime.workerPath, root, String(process.pid), String(slot)]
+  return runChild(runtime.nodePath, args, {
     cwd: root,
     env: childEnv(),
     timeoutMs: WORKER_TIMEOUT_MS,
+    ipc: true,
+    signal,
   }).then((result) => {
     const payload = parseJsonOutput(result.stdout)
     if (result.error) return { success: false, message: result.error.message }

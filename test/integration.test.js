@@ -20,6 +20,7 @@ import {
   readStatus,
   resolveRuntime,
 } from "../src/internal.js"
+import { absent } from "./codex-test-support.mjs"
 
 const REQUEST_TIMEOUT = 30_000
 const MAX_STDERR = 16 * 1024
@@ -255,6 +256,15 @@ async function main() {
     // These requests deliberately run on the same connection before readiness.
     const tools = await request(connection, "tools/list", {})
     assert.ok(tools.result?.tools?.some((tool) => tool.name === "codegraph_explore"))
+    assert.equal(await absent(join(root, ".codegraph")), true, "initialize + tools/list 不得创建索引")
+    // The first query triggers initialization and must stay retryable on this connection.
+    const initializing = await request(connection, "tools/call", {
+      name: "codegraph_explore",
+      arguments: { query: firstSymbol },
+    })
+    assert.notEqual(initializing.result?.isError, true)
+    assert.ok(initializing.result?.content?.some((item) => item.text?.includes("still initializing") && item.text.includes("retry CodeGraph later in this session")))
+    assert.ok(initializing.result?.content?.every((item) => !/isn't indexed|don't call codegraph/.test(item.text || "")))
 
     await waitForReady(runtime, root)
     const explored = await request(connection, "tools/call", {
@@ -314,8 +324,15 @@ async function main() {
     unsafeRoot = await mkdtemp(join(tmpdir(), "opencode-codegraph-bridge-symlink-"))
     outsideData = await mkdtemp(join(tmpdir(), "opencode-codegraph-bridge-outside-"))
     execFileSync("git", ["init", "--quiet", unsafeRoot])
-    await symlink(outsideData, join(unsafeRoot, ".codegraph"), "dir")
-    const outsideBefore = await readdir(outsideData)
+    // An empty target would not expose native daemon discovery following the link.
+    execFileSync("git", ["init", "--quiet", outsideData])
+    await writeFile(join(outsideData, "sample.js"), `export function ${firstSymbol}() { return "${firstValue}" }\n`)
+    execFileSync(runtime.nodePath, ["--liftoff-only", "--disable-warning=ExperimentalWarning", runtime.cliPath, "init", outsideData, "--yes"], {
+      cwd: outsideData, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1", CODEGRAPH_NO_DAEMON: "1" }, stdio: "pipe",
+    })
+    const linkedDir = codeGraphDataDir(outsideData)
+    await symlink(linkedDir, join(unsafeRoot, ".codegraph"), "dir")
+    const outsideBefore = await readdir(linkedDir)
     ;({ connection: unsafeConnection, lines: unsafeLines } = startMcp(config, unsafeRoot, {
       scenario: "symlink",
       noDaemon: false,
@@ -335,16 +352,18 @@ async function main() {
     notification(unsafeConnection, "notifications/initialized", {})
     const unsafeTools = await request(unsafeConnection, "tools/list", {})
     assert.ok(unsafeTools.result?.tools?.some((tool) => tool.name === "codegraph_explore"))
+    assert.deepEqual(await readdir(linkedDir), outsideBefore, "握手阶段不得写入符号链接数据目录")
     const unsafeCall = await request(unsafeConnection, "tools/call", {
       name: "codegraph_status",
       arguments: {},
     })
     assert.ok(unsafeCall.result?.content)
+    assert.match(unsafeCall.result.content[0].text, /符号链接/)
     await stopMcp(unsafeConnection, unsafeLines)
     unsafeConnection = null
     await waitForLockGone(unsafeRoot)
     assert.equal((await lstat(join(unsafeRoot, ".codegraph"))).isSymbolicLink(), true)
-    assert.deepEqual(await readdir(outsideData), outsideBefore, "符号链接数据目录不得被首次初始化自动写入")
+    assert.deepEqual(await readdir(linkedDir), outsideBefore, "符号链接数据目录不得被首次初始化自动写入")
   } finally {
     try {
       if (connection) await stopMcp(connection, lines)

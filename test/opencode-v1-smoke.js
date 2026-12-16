@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { readStatus, resolveRuntime } from "../src/internal.js"
+import { absent } from "./codex-test-support.mjs"
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const REQUEST_TIMEOUT_MS = 5_000
@@ -273,6 +274,9 @@ async function main() {
     server = startServer()
     await assertMcpConnected(firstRoot)
     await assertMcpConnected(secondRoot)
+    for (const projectRoot of [firstRoot, secondRoot]) {
+      assert.equal(await absent(join(projectRoot, ".codegraph")), true, `真实宿主连接后未探测前不得创建 .codegraph：${projectRoot}`)
+    }
     const effectiveResponses = await Promise.all([firstRoot, secondRoot].map((projectRoot) =>
       fetch(`http://127.0.0.1:${port}/config?directory=${encodeURIComponent(projectRoot)}`)))
     for (const effectiveResponse of effectiveResponses) {
@@ -310,6 +314,9 @@ async function main() {
     server = startServer()
     await assertMcpConnected(firstRoot)
     await assertMcpConnected(secondRoot)
+    assert.equal((await lstat(codegraphLink)).isSymbolicLink(), true, "真实宿主连接后 .codegraph 仍必须是符号链接")
+    assert.equal(await readlink(codegraphLink), externalData, "真实宿主连接后 .codegraph 仍必须指向新建的外部目录")
+    assert.deepEqual(await directorySnapshot(externalData), outsideSnapshot, "真实宿主连接后未探测前不得写入符号链接外部数据目录")
     await probeProject(command, secondEffective.mcp.codegraph.environment, secondRoot)
     assert.deepEqual(await directorySnapshot(externalData), outsideSnapshot, "符号链接外部数据目录不得被第二阶段写入")
     console.log(`OpenCode smoke passed (${entryMode} entry): rootless CodeGraph MCP connected for two projects across restart`)
