@@ -1,6 +1,6 @@
-# CodeGraph Bridge for OpenCode and Codex
+# CodeGraph Bridge for OpenCode、Codex 与 Antigravity
 
-无需手工配置 MCP 服务或执行首次索引，即可在 OpenCode 中使用 CodeGraph 的结构化代码探索能力。本包支持 OpenCode v1、v2 配置格式，以及 Codex 原生插件。
+无需手工配置 MCP 服务或执行首次索引，即可在 OpenCode 中使用 CodeGraph 的结构化代码探索能力。本包支持 OpenCode v1、v2 配置格式、Codex 原生插件，以及全局 Antigravity（`agy`）插件。
 
 [English](https://github.com/jeffusion/opencode-codegraph-bridge/blob/main/README.md)
 
@@ -18,6 +18,7 @@ CodeGraph 能回答纯文本搜索难以回答的代码结构问题，但需要�
 - 首次查询当前项目时才按需建立索引。仅打开 worktree 或列出 MCP 工具不会触发建库。
 - 为安全的 Git 根成功注入 MCP 服务后注册 session context 提示：v1 使用 `experimental.chat.system.transform`，v2 使用 `ctx.session.hook('context')`；提示建议在 CodeGraph 工具可用时使用它。
 - 使用本包安装的 `@colbymchenry/codegraph` 依赖（`^1.6.0`），不依赖全局 `codegraph` 命令。
+- 提供自包含的 Antigravity（`agy`）全局插件：一个共享的多项目 MCP 服务、`SessionStart` 后台索引/同步与会话引导，覆盖 Antigravity CLI、App 与 IDE。
 
 ## 快速开始
 
@@ -34,6 +35,34 @@ npx opencode-codegraph-bridge install --format v2
 ```
 
 安装器会将本次运行包的精确版本写入标准全局 OpenCode 配置目录（`$XDG_CONFIG_HOME/opencode`，或 `~/.config/opencode`），并保留现有配置格式。如果请求的格式与现有配置冲突，安装会停止，需手工确认并解决冲突，不会自动转换或覆盖。安装器不会修改 `AGENTS.md` 或 MCP 配置。
+
+## Antigravity（`agy`）安装与使用
+
+需要 PATH 中可用的 Node.js、npm/npx、Git 和官方 `agy` CLI。全局插件只需安装一次：
+
+```sh
+npx opencode-codegraph-bridge install --host agy
+```
+
+安装器生成版本化的自包含插件，先通过 `agy plugin validate --strict` 校验，再调用官方 `agy plugin install` 安装到 `~/.gemini/config/plugins/codegraph-bridge`，并用 `agy plugin list --json` 核对版本、启用状态与路径。它不会编辑 `~/.gemini/config/config.json`。同版本重复执行不写入；已安装更高版本不降级，已禁用的插件保持禁用。更新使用同一条命令。
+
+安装后，插件对 Antigravity CLI、App 与 IDE 生效（仅限本地会话；Remote Agents 不运行本地 `stdio` MCP）。在 Git 仓库中开启新会话即可：
+
+1. `SessionStart` hook 解析会话 `cwd` / `workspacePaths` 的安全 Git 根目录，为每个根在后台调度首次索引或增量 `codegraph sync`（已有健康索引时），不阻塞会话，并注入标明当前 `projectPath` 的引导提示。
+2. 插件的 `codegraph` MCP 服务跨工作区共享，即时响应 `initialize` / `tools/list`。工具接受 `projectPath` 参数，因此同一服务可在单个会话中服务多个仓库；`codegraph_explore` 为即时注册（eager）。
+3. 像 OpenCode 一样直接提出结构化问题。若项目尚未索引，工具会明确说明，继续使用常规文件读取与搜索即可；已有健康索引只做同步，绝不删除或重建。
+
+已有手工配置的 CodeGraph MCP 服务会保留；若出现重复工具，可在 Antigravity 的 MCP 管理界面禁用其中一个。卸载请使用 `agy plugin uninstall codegraph-bridge`。
+
+高级用法：只生成可搬移的插件而不安装，或直接启动 stdio MCP 与后台初始化：
+
+```sh
+opencode-codegraph-bridge package-agy --output /tmp/codegraph-agy-plugin
+opencode-codegraph-bridge mcp --host agy --project /path/to/repository
+opencode-codegraph-bridge init --host agy --project /path/to/repository
+```
+
+不带 `--project` 时，`mcp --host agy` 保留调用方的工作目录，仅当它恰好是安全 Git 根时才将其作为默认项目；否则以全局多项目模式运行，由每次工具调用通过 `projectPath` 选择项目。
 
 ## Codex 安装与使用
 
@@ -143,6 +172,7 @@ git clone https://github.com/jeffusion/opencode-codegraph-bridge.git
 cd opencode-codegraph-bridge && npm ci
 npm run test:unit && npm run test:integration && npm run test:opencode
 npm run test:codex && npm run test:codex:pack
+npm run test:agy
 ```
 
 本地开发时，根据 OpenCode 配置格式选择入口。v1 插件入口可指向 `./src/index.js` 或包根目录的 `index.js`。v2 的 `package` 指向包含 `server.js` 的包目录。请保留其他插件。
