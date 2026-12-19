@@ -1,0 +1,192 @@
+// Linux integration: the global multi-project MCP answers immediately from a
+// non-Git cwd, serves a repository once its index exists, and sees symbols
+// added by `init --host agy` (codegraph sync) without a restart. The real agy
+// CLI is exercised in an isolated HOME; the user's ~/.gemini is never touched.
+import test from "node:test"
+import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
+import { execFile, execFileSync } from "node:child_process"
+import { promisify } from "node:util"
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { createRequire } from "node:module"
+import { installAgy, PLUGIN_NAME } from "../src/agy-plugin.js"
+import { isReadyStatus, LOCK_NAME, readStatus, resolveRuntime } from "../src/internal.js"
+import { absent, descendants, fixture, gone, initialize, repository, rpc, until } from "./codex-test-support.mjs"
+
+const execute = promisify(execFile)
+const runtime = resolveRuntime()
+const cli = resolve("src/cli.js")
+const pkg = createRequire(import.meta.url)("../package.json")
+const linux = process.platform !== "linux" ? "requires Linux /proc" : false
+const hash = (data) => createHash("sha256").update(data).digest("hex")
+function start(cwd, project) {
+  const env = { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1", CODEGRAPH_NO_DAEMON: "1", CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT: "1" }
+  delete env.CODEGRAPH_DIR
+  delete env.CODEGRAPH_BRIDGE_PROJECT
+  const args = [cli, "mcp", "--host", "agy", ...(project ? ["--project", project] : [])]
+  return rpc(process.execPath, args, { cwd, env })
+}
+async function ready(root, client) {
+  let last
+  try {
+    await until(async () => {
+      const status = await readStatus(runtime, root, 10_000)
+      last = status
+      return status.ok && isReadyStatus(status.status, root)
+    }, "background index did not reach ready", 180_000)
+  } catch (error) {
+    throw new Error(`${error.message}; last status=${JSON.stringify(last)}; stderr=${client?.diagnostics() || "unavailable"}`)
+  }
+}
+async function explore(client, query, projectPath) {
+  const result = await client.request("tools/call", { name: "codegraph_explore", arguments: { query, projectPath } })
+  return { ...result, text: (result.content || []).map((item) => item.text || "").join("\n") }
+}
+async function shutdown(client, mode, owned, root) {
+  if (mode === "EOF") client.child.stdin.end()
+  else process.kill(client.child.pid, mode)
+  await until(() => client.child.exitCode !== null || client.child.signalCode !== null, `${mode} did not stop leader`, 20_000)
+  const exit = await client.closed
+  assert.equal(exit.code, mode === "EOF" ? 0 : mode === "SIGTERM" ? 143 : 130)
+  await until(() => gone(owned), `${mode} left a running owned process`, 12_000)
+  if (root) await until(() => absent(join(root, ".codegraph", LOCK_NAME)), `${mode} left initialization lock`, 12_000)
+}
+
+test("全局多项目 MCP：非 Git 目录即时就绪，projectPath 跨项目服务，init/sync 无需重启", { skip: linux, timeout: 300_000 }, async () => fixture(async (tmp) => {
+  const plain = join(tmp, "not a repo")
+  await mkdir(plain)
+  const root = await repository(join(tmp, "repo"))
+  const client = start(plain)
+  try {
+    await initialize(client, plain)
+    // Not indexed yet: guidance, not a hard error.
+    const before = await explore(client, "CodexBridgeInitialSymbol", root)
+    assert.notEqual(before.isError, true)
+    assert.ok(!before.text.includes("CODEX_BEFORE_65C1"))
+    const init = await execute(process.execPath, [cli, "init", "--host", "agy", "--project", root], { cwd: plain, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }, timeout: 180_000 })
+    assert.equal(init.stdout.trim(), "")
+    const indexed = await explore(client, "CodexBridgeInitialSymbol", root)
+    assert.notEqual(indexed.isError, true)
+    assert.ok(indexed.text.includes("sample.js") && indexed.text.includes("CODEX_BEFORE_65C1"), indexed.text.slice(0, 400))
+    await writeFile(join(root, "sample.js"), 'export function AgyBridgeSyncedSymbol() { return "AGY_SYNCED_94F2" }\n', { flag: "a" })
+    await execute(process.execPath, [cli, "init", "--host", "agy", "--project", root], { cwd: plain, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }, timeout: 120_000 })
+    const synced = await explore(client, "AgyBridgeSyncedSymbol", root)
+    assert.ok(synced.text.includes("sample.js") && synced.text.includes("AGY_SYNCED_94F2"), synced.text.slice(0, 400))
+    const owned = (await descendants(client.child.pid)).map((row) => row.pid)
+    assert.ok(owned.length >= 2, "must observe real launcher")
+    await shutdown(client, "EOF", owned, root)
+  } finally { await client.cleanup() }
+}))
+
+for (const mode of ["SIGTERM", "SIGINT"]) test(`全局多项目 MCP：${mode} 只发给 leader，launcher 自动清理`, { skip: linux, timeout: 60_000 }, async () => fixture(async (tmp) => {
+  const plain = join(tmp, "plain")
+  await mkdir(plain)
+  const client = start(plain)
+  try {
+    await initialize(client, plain)
+    await until(async () => (await descendants(client.child.pid)).length >= 2, "no launcher observed", 15_000)
+    const owned = (await descendants(client.child.pid)).map((row) => row.pid)
+    await shutdown(client, mode, owned)
+  } finally { await client.cleanup() }
+}))
+
+test("显式 --project 模式：后台初始化、explore、live watcher 与 EOF 清理", { skip: linux, timeout: 240_000 }, async () => fixture(async (tmp) => {
+  const root = await repository(join(tmp, "repo"))
+  const client = start(root, root)
+  try {
+    await initialize(client, root)
+    await ready(root, client)
+    const result = await explore(client, "CodexBridgeInitialSymbol")
+    assert.notEqual(result.isError, true)
+    assert.ok(result.text.includes("sample.js") && result.text.includes("CODEX_BEFORE_65C1"))
+    await writeFile(join(root, "sample.js"), 'export function AgyBridgeWatcherSymbol() { return "AGY_AFTER_7B3E" }\n', { flag: "a" })
+    await until(async () => {
+      const watched = await explore(client, "AgyBridgeWatcherSymbol")
+      return watched.text.includes("sample.js") && watched.text.includes("AGY_AFTER_7B3E")
+    }, "watcher did not expose changed source")
+    const owned = (await descendants(client.child.pid)).map((row) => row.pid)
+    assert.ok(owned.length >= 2, "must observe real launcher")
+    await shutdown(client, "EOF", owned, root)
+  } finally { await client.cleanup() }
+}))
+
+test("官方 agy CLI：隔离 HOME 安装、list、重复同版零写、旧版升级、禁用保持", { timeout: 180_000 }, async (t) => fixture(async (tmp) => {
+  const agy = process.env.AGY_TEST_BINARY || "agy"
+  let version
+  try { version = (await execute(agy, ["--version"])).stdout.trim() } catch { t.skip("official agy CLI unavailable"); return }
+  assert.match(version, /^\d+\.\d+\.\d+$/)
+  const home = join(tmp, "home")
+  await mkdir(home)
+  const env = { ...process.env, HOME: home }
+  delete env.XDG_CONFIG_HOME
+  const list = async () => JSON.parse((await execute(agy, ["plugin", "list", "--json"], { env })).stdout)
+  const install = () => installAgy({ env, agy })
+  const first = await install()
+  assert.equal(first.changed, true)
+  assert.equal(first.path, join(home, ".gemini", "config", "plugins", PLUGIN_NAME))
+  let entry = (await list()).find((item) => item.name === PLUGIN_NAME)
+  assert.equal(entry.version, pkg.version)
+  assert.equal(entry.enabled, true)
+  const config = join(home, ".gemini", "config", "config.json")
+  // agy only writes config.json once an enablement choice is recorded; compare
+  // it only when a fresh install happened to create it.
+  const configBefore = await readFile(config, "utf8").catch(() => null)
+  const configStat = configBefore === null ? null : await stat(config)
+  const treeBefore = await tree(first.path)
+  const second = await install()
+  assert.equal(second.changed, false)
+  if (configBefore !== null) {
+    assert.equal(await readFile(config, "utf8"), configBefore)
+    assert.equal((await stat(config)).mtimeMs, configStat.mtimeMs)
+  }
+  assert.deepEqual(await tree(first.path), treeBefore)
+  // Seed a prior version inside this isolated fixture, register it through the
+  // real CLI, then verify the bridge upgrades through the same API.
+  const old = join(tmp, "old-plugin")
+  const bundle = await readFile(join(first.path, "plugin.json"), "utf8")
+  await rm(first.path, { recursive: true, force: true })
+  await execute(agy, ["plugin", "uninstall", PLUGIN_NAME], { env }).catch(() => {})
+  await mkdir(old)
+  await rm(join(tmp, "seed"), { recursive: true, force: true })
+  const seeded = join(tmp, "seed")
+  const { packageAgy } = await import("../src/agy-plugin.js")
+  await packageAgy(seeded)
+  await rename(seeded, old)
+  const manifestPath = join(old, "plugin.json")
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"))
+  manifest.version = "0.0.1"
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  const inventoryPath = join(old, ".bridge-files.json")
+  const inventory = JSON.parse(await readFile(inventoryPath, "utf8"))
+  inventory["plugin.json"] = hash(await readFile(manifestPath))
+  await writeFile(inventoryPath, JSON.stringify(inventory))
+  await execute(agy, ["plugin", "install", old], { env })
+  assert.equal((await list()).find((item) => item.name === PLUGIN_NAME).version, "0.0.1")
+  const upgraded = await install()
+  assert.equal(upgraded.changed, true)
+  entry = (await list()).find((item) => item.name === PLUGIN_NAME)
+  assert.equal(entry.version, pkg.version)
+  assert.equal(entry.enabled, true)
+  await execute(agy, ["plugin", "disable", PLUGIN_NAME], { env })
+  assert.equal((await list()).find((item) => item.name === PLUGIN_NAME).enabled, false)
+  const disabled = await install()
+  assert.equal(disabled.changed, false)
+  assert.equal(disabled.disabled, true)
+  assert.equal((await list()).find((item) => item.name === PLUGIN_NAME).enabled, false)
+  assert.equal(bundle.length > 0, true)
+  t.diagnostic(`agy=${version}; version=${pkg.version}; upgrade 0.0.1 -> ${pkg.version} verified; disabled state preserved`)
+}))
+
+async function tree(root, result = {}, prefix = "") {
+  for (const entry of await (await import("node:fs/promises")).readdir(root, { withFileTypes: true })) {
+    const key = join(prefix, entry.name)
+    const path = join(root, entry.name)
+    const info = await stat(path)
+    result[key] = { mtime: info.mtimeMs, inode: info.ino, mode: info.mode }
+    if (entry.isDirectory()) await tree(path, result, key)
+    else result[key].hash = hash(await readFile(path))
+  }
+  return result
+}

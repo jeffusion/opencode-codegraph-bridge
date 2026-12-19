@@ -64,5 +64,9 @@ jobs:
           name: codegraph-codex-marketplace
           path: /tmp/codegraph-codex-marketplace
           include-hidden-files: true
+      - name: Antigravity integration tests
+        run: npm run test:agy
+      - name: Generate Antigravity plugin
+        run: node src/cli.js package-agy --output /tmp/codegraph-agy-plugin
       - name: Package dry run
         run: npm pack --dry-run
