@@ -44,7 +44,12 @@ function unsafeRootReason(root) {
 
 /** Codex can open a repository subdirectory; Git is the root authority. */
 export function resolveCodexProjectRoot(directory) {
-  if (typeof directory !== "string" || !directory) return { root: null, reason: "Codex 未提供项目目录" }
+  return resolveGitProjectRoot(directory, "Codex")
+}
+
+/** Hosts that may open a repository subdirectory: Git is the root authority. */
+export function resolveGitProjectRoot(directory, hostLabel = "Host") {
+  if (typeof directory !== "string" || !directory) return { root: null, reason: `${hostLabel} 未提供项目目录` }
   const cwd = normalizeRealpath(directory)
   if (!cwd || !statIsDirectory(cwd)) return { root: null, reason: "项目目录不存在或不可读" }
   const unsafe = unsafeRootReason(cwd)

@@ -1,6 +1,6 @@
-# CodeGraph Bridge for OpenCode and Codex
+# CodeGraph Bridge for OpenCode, Codex and Antigravity
 
-Use CodeGraph's structural code exploration in OpenCode without manually wiring an MCP server or running the first index. This package supports OpenCode v1/v2 formats and native Codex plugins.
+Use CodeGraph's structural code exploration in OpenCode without manually wiring an MCP server or running the first index. This package supports OpenCode v1/v2 formats, native Codex plugins and a global Antigravity (`agy`) plugin.
 
 [中文](https://github.com/jeffusion/opencode-codegraph-bridge/blob/main/README.zh-CN.md)
 
@@ -18,6 +18,7 @@ CodeGraph can answer structural questions that plain text search cannot, but its
 - Builds the first index on demand. Opening a worktree or listing MCP tools does not start a build.
 - After successfully injecting the MCP server for a safe Git root, registers session-context guidance using `experimental.chat.system.transform` in v1 and `ctx.session.hook('context')` in v2; the guidance recommends CodeGraph when its tools are available.
 - Uses the installed `@colbymchenry/codegraph` dependency (`^1.6.0`), not a global `codegraph` command.
+- Ships a self-contained Antigravity (`agy`) global plugin: one shared multi-project MCP server, `SessionStart` background indexing/sync and session guidance across Antigravity CLI, App and IDE.
 
 ## Quick start
 
@@ -34,6 +35,34 @@ npx opencode-codegraph-bridge install --format v2
 ```
 
 The installer writes the exact package version for this invocation to the standard global OpenCode config directory (`$XDG_CONFIG_HOME/opencode`, or `~/.config/opencode`). It preserves the existing configuration format; if the requested format conflicts with the existing configuration, installation stops and you must resolve the conflict manually. It does not change `AGENTS.md` or MCP configuration.
+
+## Antigravity (`agy`) installation and usage
+
+Have Node.js, npm/npx, Git and the official `agy` CLI on PATH. Install the global plugin once:
+
+```sh
+npx opencode-codegraph-bridge install --host agy
+```
+
+The installer generates a versioned, self-contained plugin, validates it with `agy plugin validate --strict`, installs it through the official `agy plugin install` command into `~/.gemini/config/plugins/codegraph-bridge`, and confirms version, enabled state and path with `agy plugin list --json`. It never edits `~/.gemini/config/config.json`. Re-running with the same version writes nothing; a higher installed version is never downgraded and a plugin you disabled stays disabled. Update with the same command.
+
+Once installed, the plugin is available to Antigravity CLI, App and IDE (local sessions only; Remote Agents do not run local `stdio` MCP servers). Start a new conversation inside a Git repository:
+
+1. The `SessionStart` hook resolves the safe Git roots of the session's `cwd` / `workspacePaths`, schedules background indexing (first run) or an incremental `codegraph sync` (existing healthy index) for each root without blocking the session, and injects guidance that names the current `projectPath`.
+2. The plugin's `codegraph` MCP server is shared across workspaces and answers `initialize` / `tools/list` immediately. Tools accept a `projectPath` argument, so the same server can serve several repositories in one session; `codegraph_explore` is eagerly registered.
+3. Ask structural questions the same way as in OpenCode. If a project is not indexed yet, the tool says so and you keep using ordinary file reads and searches; an existing healthy index is synced, never deleted or rebuilt.
+
+An existing manually configured CodeGraph MCP server is left untouched; if you see duplicate tools, disable one of them in Antigravity's MCP management. To uninstall, run `agy plugin uninstall codegraph-bridge`.
+
+Advanced usage: generate the portable plugin without installing it, or run the stdio MCP server and the background init directly:
+
+```sh
+opencode-codegraph-bridge package-agy --output /tmp/codegraph-agy-plugin
+opencode-codegraph-bridge mcp --host agy --project /path/to/repository
+opencode-codegraph-bridge init --host agy --project /path/to/repository
+```
+
+Without `--project`, `mcp --host agy` keeps the caller's working directory and only adopts it as the default project when it already is a safe Git root; otherwise it runs in global multi-project mode where every tool call selects its project through `projectPath`.
 
 ## Codex installation and usage
 
@@ -143,6 +172,7 @@ git clone https://github.com/jeffusion/opencode-codegraph-bridge.git
 cd opencode-codegraph-bridge && npm ci
 npm run test:unit && npm run test:integration && npm run test:opencode
 npm run test:codex && npm run test:codex:pack
+npm run test:agy
 ```
 
 For local development, use the entry form for the OpenCode configuration format in use. In v1, point the plugin entry to `./src/index.js` or the package-root `index.js`. In v2, point `package` at the absolute package directory containing `server.js`. Retain other plugins.

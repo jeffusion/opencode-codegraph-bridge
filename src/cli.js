@@ -12,7 +12,7 @@ const { name: PACKAGE_NAME, version: PACKAGE_VERSION } = require("../package.jso
 const SCHEMA = "https://opencode.ai/config.json"
 
 function usage() {
-  return "Usage: npx opencode-codegraph-bridge install [--host opencode|codex] [--format v1|v2]\n       opencode-codegraph-bridge mcp --host codex [--project DIR]\n       opencode-codegraph-bridge package-codex --output DIR\n\nInstall defaults to OpenCode v1. Codex installation uses the official plugin CLI."
+  return "Usage: npx opencode-codegraph-bridge install [--host opencode|codex|agy] [--format v1|v2]\n       opencode-codegraph-bridge mcp --host codex|agy [--project DIR]\n       opencode-codegraph-bridge init --host agy --project DIR\n       opencode-codegraph-bridge package-codex --output DIR\n       opencode-codegraph-bridge package-agy --output DIR\n\nInstall defaults to OpenCode v1. Codex and Antigravity (agy) installations use their official plugin CLIs."
 }
 
 /** @param {NodeJS.ProcessEnv} env */
@@ -131,7 +131,7 @@ export async function run(options = {}) {
     return 1
   }
   if (parsed.tokens.some((token) => token.kind === "option" && !["help", "version", "format", "host", "project", "output"].includes(token.name)) ||
-    parsed.positionals.some((value) => !["install", "mcp", "package-codex"].includes(value)) || parsed.positionals.length > 1) {
+    parsed.positionals.some((value) => !["install", "mcp", "init", "package-codex", "package-agy"].includes(value)) || parsed.positionals.length > 1) {
     stderr.write(`${usage()}\n`)
     return 1
   }
@@ -150,12 +150,13 @@ export async function run(options = {}) {
   const command = parsed.positionals[0]
   const host = parsed.values.host || "opencode"
   const requestedFormat = parsed.values.format
-  const allowed = command === "install" ? ["host", "format"] : command === "mcp" ? ["host", "project"] : ["output"]
+  const allowed = command === "install" ? ["host", "format"] : command === "mcp" ? ["host", "project"] : command === "init" ? ["host", "project"] : ["output"]
   if (parsed.tokens.some((token) => token.kind === "option" && !["help", "version", ...allowed].includes(token.name)) ||
-      !["opencode", "codex"].includes(host) ||
-      (requestedFormat !== undefined && (host === "codex" || !["v1", "v2"].includes(requestedFormat))) ||
-      (command === "mcp" && parsed.values.host !== "codex")) {
-    stderr.write(`Invalid options. --format must be v1 or v2 and is only supported for OpenCode.\n${usage()}\n`)
+      !["opencode", "codex", "agy"].includes(host) ||
+      (requestedFormat !== undefined && (host !== "opencode" || !["v1", "v2"].includes(requestedFormat))) ||
+      (command === "mcp" && !["codex", "agy"].includes(parsed.values.host)) ||
+      (command === "init" && (parsed.values.host !== "agy" || !parsed.values.project))) {
+    stderr.write(`Invalid options. --format must be v1 or v2 and is only supported for OpenCode. mcp requires --host codex or agy; init requires --host agy with --project.\n${usage()}\n`)
     return 1
   }
   try {
@@ -164,7 +165,20 @@ export async function run(options = {}) {
       stdout.write(`Generated Codex marketplace: ${await packageCodex(parsed.values.output)}\n`)
       return 0
     }
+    if (command === "package-agy") {
+      const { packageAgy } = await import("./agy-plugin.js")
+      stdout.write(`Generated Antigravity plugin: ${await packageAgy(parsed.values.output)}\n`)
+      return 0
+    }
+    if (command === "init") {
+      const { runAgyInit } = await import("./agy-mcp.js")
+      return await runAgyInit({ project: parsed.values.project, env: options.env, stderr })
+    }
     if (command === "mcp") {
+      if (host === "agy") {
+        const { runAgyMcp } = await import("./agy-mcp.js")
+        return await runAgyMcp({ project: parsed.values.project, env: options.env, stdout, stderr })
+      }
       const { runCodexMcp } = await import("./codex-mcp.js")
       return await runCodexMcp({ project: parsed.values.project, env: options.env, stdout, stderr })
     }
@@ -172,6 +186,12 @@ export async function run(options = {}) {
       const { installCodex } = await import("./codex-plugin.js")
       const result = await installCodex({ env: options.env })
       stdout.write(`${result.changed ? "Installed" : "Already installed"} codegraph-bridge@${result.version}.${result.disabled ? " It remains disabled." : " Restart Codex; review the plugin command hooks once in /hooks to allow session guidance."}\n`)
+      return 0
+    }
+    if (host === "agy") {
+      const { installAgy } = await import("./agy-plugin.js")
+      const result = await installAgy({ env: options.env })
+      stdout.write(`${result.changed ? "Installed" : "Already installed"} ${result.changed ? "Antigravity plugin " : ""}codegraph-bridge@${result.version} in ${result.path}.${result.disabled ? " It remains disabled." : " Start a new Antigravity conversation in a Git repository; background indexing and session guidance begin with the first session."}\n`)
       return 0
     }
     const directory = await ensureSafeDirectory(configDirectory(options.env || process.env))
