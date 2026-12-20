@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.9.0...v0.10.0) (2026-12-20)
+
+
+### Features
+
+* **agy:** add cold-start indexing gate, post-edit sync, and stronger guidance ([68dba07](https://github.com/jeffusion/opencode-codegraph-bridge/commit/68dba070f9f29eaea597c7194bf6c120ffc4a018))
+* **agy:** add global Antigravity plugin support ([49acac2](https://github.com/jeffusion/opencode-codegraph-bridge/commit/49acac282ba457435b2127170996cca30e4cb691))
+
 ## [0.9.0](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.8.0...v0.9.0) (2026-12-16)
 
 
