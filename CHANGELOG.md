@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.10.0...v0.10.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **agy:** resolve runtime before cold-start SessionStart init ([9c31627](https://github.com/jeffusion/opencode-codegraph-bridge/commit/9c31627623d997ec9dbbf829a97fb227a65453d3))
+
 ## [0.10.0](https://github.com/jeffusion/opencode-codegraph-bridge/compare/v0.9.0...v0.10.0) (2026-12-20)
 
 
