@@ -26,10 +26,11 @@ name: codegraph-exploration
 description: Explore repository structure, locate symbols, trace callers and dependencies using available CodeGraph tools. Use when a task needs structural understanding of code in a workspace.
 ---
 
-Use the available CodeGraph exploration tools for structural code questions. The CodeGraph server is shared across workspaces: when a tool accepts \`projectPath\`, pass the root of the current workspace as an absolute path. Follow the tool instructions and use the returned context for targeted file reads.
+Use \`codegraph_explore\` first for structural code questions (architecture, symbol lookup, call paths, pre-edit blast radius). It returns verbatim, line-numbered source grouped by file plus callers, callees, and blast radius in one call.
 
-Initial indexing and incremental sync run in the background when a session starts: tool availability alone does not mean the index is ready. If indexing is incomplete, tools are unavailable, or results are insufficient or stale, continue with permitted file reads and searches. When multiple CodeGraph servers are available, use one consistently. Never claim that indexing succeeded without checking the tool result.
-`
+The CodeGraph server is shared across workspaces: always pass \`projectPath\` as the absolute Git root of the current workspace (or the project the user named), and pass \`maxFiles: 3\` or \`4\` with focused names so Antigravity does not truncate the returned source blocks. Follow the tool instructions and use the returned context for targeted file reads.
+
+Initial indexing and incremental sync run automatically in the background (session start, cold-start query, and post-edit sync). Tool availability alone does not mean the index is ready: if a tool reports that initialization is still in progress, continue with permitted file reads and searches and retry CodeGraph later in the same session. If the project is genuinely unindexed, results are insufficient or stale, or you need non-indexed files (Markdown, JSON, configs), fall back to permitted file reads and searches. When multiple CodeGraph servers are available, use one consistently. Never claim that indexing succeeded without checking the tool result.`
 
 /** Files of the self-contained Antigravity plugin. */
 export async function pluginFiles() {
@@ -45,7 +46,13 @@ export async function pluginFiles() {
       env: { CODEGRAPH_NO_DOWNLOAD: "1" }, timeoutSeconds: 180,
       tools: { codegraph_explore: { eager: true } },
     } } }),
-    "hooks.json": json({ [PLUGIN_NAME]: { SessionStart: [{ type: "command", command: "node ./scripts/agy-hook.mjs", timeout: 10 }] } }),
+    "hooks.json": json({ [PLUGIN_NAME]: {
+      SessionStart: [{ type: "command", command: "node ./scripts/agy-hook.mjs", timeout: 10 }],
+      PostToolUse: [{
+        matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        hooks: [{ type: "command", command: "node ./scripts/agy-hook.mjs", timeout: 10 }],
+      }],
+    } }),
     "rules/AGENTS.md": AGY_RULE,
     "skills/codegraph-exploration/SKILL.md": SKILL,
     "scripts/agy-bootstrap.mjs": bootstrap,

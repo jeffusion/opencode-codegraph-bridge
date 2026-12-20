@@ -50,7 +50,8 @@ npx opencode-codegraph-bridge install --host agy
 
 1. `SessionStart` hook 解析会话 `cwd` / `workspacePaths` 的安全 Git 根目录，为每个根在后台调度首次索引或增量 `codegraph sync`（已有健康索引时），不阻塞会话，并注入标明当前 `projectPath` 的引导提示。
 2. 插件的 `codegraph` MCP 服务跨工作区共享，即时响应 `initialize` / `tools/list`。工具接受 `projectPath` 参数，因此同一服务可在单个会话中服务多个仓库；`codegraph_explore` 为即时注册（eager）。
-3. 像 OpenCode 一样直接提出结构化问题。若项目尚未索引，工具会明确说明，继续使用常规文件读取与搜索即可；已有健康索引只做同步，绝不删除或重建。
+3. 对尚未索引项目的冷启动查询由按项目的门禁接住：服务会启动该项目的后台索引并返回可重试的“正在初始化”提示，避免共享的上游会话将其误判为永久未索引；索引完成后同一会话重试即可返回真实结果，无需重启 MCP。由于共享服务没有实时文件监听，`PostToolUse` hook 会在编辑代码后按项目节流调度后台 `codegraph sync`（每项目最多每 20 秒一次）；数据库存在但索引不健康时只报告失败，绝不删除或重建。
+4. 像 OpenCode 一样直接提出结构化问题。插件引导建议调用 `codegraph_explore` 时传 `maxFiles: 3` 或 `4` 以避免宿主截断输出，Markdown、JSON 等非索引文件继续用常规文件读取。
 
 已有手工配置的 CodeGraph MCP 服务会保留；若出现重复工具，可在 Antigravity 的 MCP 管理界面禁用其中一个。卸载请使用 `agy plugin uninstall codegraph-bridge`。
 
