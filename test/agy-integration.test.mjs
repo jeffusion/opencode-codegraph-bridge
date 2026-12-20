@@ -5,13 +5,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { execFile, execFileSync } from "node:child_process"
+import { execFile, execFileSync, spawn } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
-import { installAgy, PLUGIN_NAME } from "../src/agy-plugin.js"
+import { installAgy, packageAgy, PLUGIN_NAME } from "../src/agy-plugin.js"
 import { isReadyStatus, LOCK_NAME, readStatus, resolveRuntime } from "../src/internal.js"
 import { absent, descendants, fixture, gone, initialize, repository, rpc, until } from "./codex-test-support.mjs"
 
@@ -126,6 +126,67 @@ test("显式 --project 模式：后台初始化、explore、live watcher 与 EOF
     assert.ok(owned.length >= 2, "must observe real launcher")
     await shutdown(client, "EOF", owned, root)
   } finally { await client.cleanup() }
+}))
+
+test("SessionStart 生成的 hook：无 .codegraph 新仓库无需 MCP 查询即可完成后台预索引", { skip: linux, timeout: 240_000 }, async () => fixture(async (tmp) => {
+  const root = await repository(join(tmp, "cold-repo"))
+  assert.equal(await absent(join(root, ".codegraph")), true)
+  const bundle = await packageAgy(join(tmp, "plugin"))
+  const hooks = JSON.parse(await readFile(join(bundle, "hooks.json"), "utf8"))
+  assert.equal(hooks[PLUGIN_NAME].SessionStart[0].command, "node ./scripts/agy-hook.mjs")
+  // Offline npx shim: run the real generated init-bootstrap/agy-bootstrap chain
+  // against this checkout while capturing what `stdio: "ignore"` would drop.
+  const bin = join(tmp, "bin")
+  const shim = join(tmp, "npx-shim.mjs")
+  const logFile = join(tmp, "npx.log")
+  const doneFile = join(tmp, "npx.done")
+  await mkdir(bin)
+  await writeFile(shim, `import { spawn } from "node:child_process"
+import { writeFileSync } from "node:fs"
+const args = process.argv.slice(2)
+const idx = args.indexOf(${JSON.stringify(`${pkg.name}@${pkg.version}`)})
+if (idx === -1) { writeFileSync(process.env.AGY_TEST_DONE, JSON.stringify({ code: 1, stdout: "", stderr: "shim: bridge spec not found: " + args.join(" ") })); process.exit(1) }
+writeFileSync(process.env.AGY_TEST_LOG, JSON.stringify(args))
+const child = spawn(process.execPath, [process.env.AGY_TEST_CLI, ...args.slice(idx + 1)], { cwd: process.cwd(), env: process.env, stdio: ["ignore", "pipe", "pipe"], shell: false })
+let stdout = ""
+let stderr = ""
+child.stdout.on("data", (chunk) => { stdout += chunk })
+child.stderr.on("data", (chunk) => { stderr += chunk })
+child.once("error", (error) => { writeFileSync(process.env.AGY_TEST_DONE, JSON.stringify({ code: -1, stdout, stderr: stderr + "\\n" + error.message })); process.exit(1) })
+child.once("close", (code, signal) => { writeFileSync(process.env.AGY_TEST_DONE, JSON.stringify({ code, signal, stdout, stderr })); process.exit(code ?? 1) })
+`)
+  const npx = join(bin, "npx")
+  await writeFile(npx, `#!/bin/sh
+exec "$AGY_TEST_NODE" "$AGY_TEST_SHIM" "$@"
+`)
+  await chmod(npx, 0o755)
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH || ""}`, CODEGRAPH_NO_DOWNLOAD: "1", CODEGRAPH_NO_DAEMON: "1",
+    AGY_TEST_NODE: process.execPath, AGY_TEST_SHIM: shim, AGY_TEST_CLI: cli, AGY_TEST_LOG: logFile, AGY_TEST_DONE: doneFile }
+  delete env.CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT
+  delete env.CODEGRAPH_DIR
+  delete env.CODEGRAPH_BRIDGE_PROJECT
+  const hook = spawn(process.execPath, ["./scripts/agy-hook.mjs"], { cwd: bundle, env, stdio: ["pipe", "pipe", "pipe"], shell: false })
+  let hookStdout = ""
+  let hookStderr = ""
+  hook.stdout.on("data", (chunk) => { hookStdout += chunk })
+  hook.stderr.on("data", (chunk) => { hookStderr += chunk })
+  const hookClosed = new Promise((resolve) => hook.once("close", (code) => resolve(code)))
+  hook.stdin.end(JSON.stringify({ hookEventName: "SessionStart", cwd: root }))
+  assert.equal(await hookClosed, 0, hookStderr)
+  const payload = JSON.parse(hookStdout)
+  assert.ok(payload.injectSteps[0].systemMessage.systemMessage.includes(root))
+  // No MCP process and no MCP query: the index must come from the hook alone.
+  await until(async () => {
+    const done = JSON.parse(await readFile(doneFile, "utf8").catch(() => "null"))
+    return done && done.code !== undefined && (done.code !== 0 || stat(join(root, ".codegraph")).catch(() => null))
+  }, "init worker did not finish", 180_000)
+  const done = JSON.parse(await readFile(doneFile, "utf8"))
+  assert.deepEqual({ code: done.code, stdout: done.stdout, stderr: done.stderr }, { code: 0, stdout: "", stderr: "" })
+  const logged = JSON.parse(await readFile(logFile, "utf8"))
+  assert.deepEqual(logged.slice(3), ["--prefer-offline", `${pkg.name}@${pkg.version}`, "init", "--host", "agy", "--project", root])
+  const status = await readStatus(runtime, root, 10_000)
+  assert.equal(status.ok && isReadyStatus(status.status, root), true, JSON.stringify(status))
+  assert.equal(await absent(join(root, ".codegraph", LOCK_NAME)), true)
 }))
 
 test("官方 agy CLI：隔离 HOME 安装、list、重复同版零写、旧版升级、禁用保持", { timeout: 180_000 }, async (t) => fixture(async (tmp) => {

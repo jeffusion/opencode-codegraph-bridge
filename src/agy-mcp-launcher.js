@@ -150,6 +150,7 @@ async function main() {
         fail(`自动初始化已跳过：${safety.reason}`)
         return
       }
+      const runtime = resolveRuntime()
       await runInit(runtime, project.root, safety, controller.signal)
     } finally {
       process.removeListener("SIGTERM", abort)
