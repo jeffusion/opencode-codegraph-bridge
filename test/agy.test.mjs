@@ -8,8 +8,9 @@ import { dirname, join, parse } from "node:path"
 import { Readable } from "node:stream"
 import { createRequire } from "node:module"
 import { resolveGitProjectRoot } from "../src/project.mjs"
-import { canScheduleInit, contextForEvent, defaultSpawnInit, extractProjectRoots, runHook } from "../src/agy-hook.mjs"
-import { AGY_PROMPT, buildAgyPrompt } from "../src/guidance.mjs"
+import { canScheduleInit, canScheduleSync, contextForEvent, defaultSpawnInit, extractEditedRoot, extractProjectRoots, isSyncThrottled, POST_TOOL_MATCHER, runHook, SYNC_THROTTLE_MS } from "../src/agy-hook.mjs"
+import { createMultiProjectIndexingGate } from "../src/indexing.mjs"
+import { AGY_PROMPT, AGY_RULE, buildAgyPrompt, CODEX_PROMPT, SYSTEM_PROMPT } from "../src/guidance.mjs"
 import { installAgy, packageAgy, pluginFiles, PLUGIN_NAME, verifyBundle } from "../src/agy-plugin.js"
 import { run } from "../src/cli.js"
 import { absent, descendants, gone, rpc, until } from "./codex-test-support.mjs"
@@ -158,10 +159,23 @@ test("原生插件固定当前精确版本且可独立运行 Hook 与 MCP/init b
   assert.deepEqual(mcp.args, ["${PLUGIN_ROOT}/scripts/mcp-bootstrap.mjs"])
   assert.equal(mcp.env.CODEGRAPH_NO_DOWNLOAD, "1")
   assert.equal(mcp.tools.codegraph_explore.eager, true)
-  const hooks = JSON.parse(files["hooks.json"])[PLUGIN_NAME].SessionStart
+  const hookConfig = JSON.parse(files["hooks.json"])[PLUGIN_NAME]
+  const hooks = hookConfig.SessionStart
   assert.equal(hooks[0].command, "node ./scripts/agy-hook.mjs")
+  assert.equal(hookConfig.PostToolUse[0].matcher, POST_TOOL_MATCHER)
+  assert.equal(hookConfig.PostToolUse[0].hooks[0].command, "node ./scripts/agy-hook.mjs")
+  assert.equal(hookConfig.PostToolUse[0].hooks[0].timeout, 10)
   assert.match(files["rules/AGENTS.md"], /projectPath/)
+  assert.match(files["rules/AGENTS.md"], /maxFiles/)
+  assert.ok(!files["rules/AGENTS.md"].includes("instead of retrying"))
+  assert.ok(AGY_PROMPT.includes("maxFiles: 3 or 4"))
+  assert.ok(AGY_PROMPT.includes("retry CodeGraph later in this session"))
+  assert.ok(AGY_RULE.includes("maxFiles"))
+  assert.ok(!AGY_RULE.includes("instead of retrying"))
+  assert.ok(!SYSTEM_PROMPT.includes("maxFiles"))
+  assert.ok(!CODEX_PROMPT.includes("maxFiles"))
   assert.match(files["skills/codegraph-exploration/SKILL.md"], /^name: codegraph-exploration$/m)
+  assert.match(files["skills/codegraph-exploration/SKILL.md"], /maxFiles: 3/)
   assert.ok(files["scripts/mcp-bootstrap.mjs"].includes(`runNpxBridge("${pkg.name}@${pkg.version}", ["mcp", "--host", "agy"])`))
   assert.ok(files["scripts/init-bootstrap.mjs"].includes(`["init", "--host", "agy", "--project", project]`))
   const target = join(root, "market")
@@ -367,4 +381,136 @@ createInterface({ input: process.stdin }).on("line", line => {
     await until(() => gone(owned), "bootstrap left running descendants", 10_000)
     assert.equal(await absent(prefix), true)
   } finally { await client.cleanup() }
+}))
+
+
+test("多项目冷启动门禁：按 projectPath 路由、拦截未索引并返回可重试文案、透传就绪与失败", async () => {
+  const root = "/tmp/project-alpha"
+  let checkCalls = []
+  const decisions = new Map()
+  const output = { text: "", write(value) { this.text += value } }
+  const gate = createMultiProjectIndexingGate(
+    output,
+    (raw) => (typeof raw === "string" && raw ? raw : null),
+    async (target) => {
+      checkCalls.push(target)
+      return decisions.get(target) || { action: "forward" }
+    },
+  )
+  const send = (obj) => new Promise((resolve) => {
+    gate.write(`${JSON.stringify(obj)}\n`)
+    gate.once("drain", resolve)
+    setImmediate(resolve)
+  })
+  const lines = []
+  gate.on("data", (chunk) => { for (const line of chunk.toString().split("\n")) if (line) lines.push(JSON.parse(line)) })
+  // Non-managed traffic passes straight through.
+  await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+  await send({ jsonrpc: "2.0", method: "notifications/initialized" })
+  assert.equal(checkCalls.length, 0)
+  assert.equal(lines.length, 2)
+  // Unknown target passes through without invoking checkProject.
+  await send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "codegraph_explore", arguments: { query: "x" } } })
+  assert.equal(checkCalls.length, 0)
+  assert.equal(lines.length, 3)
+  // Initializing project gets a retryable local response, upstream untouched.
+  decisions.set(root, { action: "initializing" })
+  await send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "codegraph_explore", arguments: { query: "x", projectPath: root } } })
+  const initReply = JSON.parse(output.text.trim())
+  assert.equal(initReply.id, 3)
+  assert.match(initReply.result.content[0].text, /still initializing/)
+  assert.match(initReply.result.content[0].text, /retry CodeGraph later in this session/)
+  assert.equal(lines.length, 3)
+  // Failed/unhealthy project gets a failure reply, upstream untouched.
+  output.text = ""
+  decisions.set(root, { action: "fail", message: "unsafe link" })
+  await send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "codegraph_explore", arguments: { query: "x", projectPath: root } } })
+  const failReply = JSON.parse(output.text.trim())
+  assert.equal(failReply.id, 4)
+  assert.match(failReply.result.content[0].text, /automatic initialization failed/)
+  assert.match(failReply.result.content[0].text, /unsafe link/)
+  assert.equal(lines.length, 3)
+  // Ready project passes through to upstream.
+  decisions.set(root, { action: "forward" })
+  await send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "codegraph_explore", arguments: { query: "x", projectPath: root } } })
+  assert.equal(lines.length, 4)
+  assert.equal(lines.at(-1).id, 5)
+  // Non-codegraph tool is never gated.
+  decisions.set(root, { action: "initializing" })
+  await send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "other_tool", arguments: { projectPath: root } } })
+  assert.equal(lines.length, 5)
+  gate.end()
+})
+
+test("PostToolUse 节流同步：已有库触发、窗口内去重、超窗放行、无库与忽略路径跳过、严格返回空对象", async () => temporary(async (root) => {
+  const repo = await git(join(root, "repo"))
+  const file = join(repo, "src", "sample.js")
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, "export const sample = 1\n")
+  const stamps = join(root, "stamps")
+  const scheduled = []
+  const event = { hookEventName: "PostToolUse", cwd: repo, toolCall: { name: "edit_file", args: { Path: file } } }
+  // No database yet: never triggers a first index from PostToolUse.
+  assert.deepEqual(contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: stamps, now: 1_000_000 }), {})
+  assert.deepEqual(scheduled, [])
+  assert.equal(canScheduleSync(repo), false)
+  // Create a published database.
+  await mkdir(join(repo, ".codegraph"), { recursive: true })
+  await writeFile(join(repo, ".codegraph", "codegraph.db"), "sqlite")
+  assert.equal(canScheduleSync(repo), true)
+  // First edit schedules a sync and returns strict {} (no keys).
+  const first = contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: stamps })
+  assert.deepEqual(first, {})
+  assert.deepEqual(scheduled, [repo])
+  // Within throttle window: skipped (mtime is real wall clock).
+  scheduled.length = 0
+  assert.deepEqual(contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: stamps }), {})
+  assert.deepEqual(scheduled, [])
+  assert.equal(isSyncThrottled(repo, { stampDir: stamps }), true)
+  // After the window: schedules again once the stamp age passes the threshold.
+  const stampFile = await readdir(stamps).then((files) => join(stamps, files[0]))
+  const past = new Date(Date.now() - SYNC_THROTTLE_MS - 5_000)
+  await (await import("node:fs/promises")).utimes(stampFile, past, past)
+  // A single hook invocation past the window schedules and refreshes the stamp.
+  assert.deepEqual(contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: stamps }), {})
+  assert.deepEqual(scheduled, [repo])
+  assert.equal(isSyncThrottled(repo, { stampDir: stamps }), true)
+  // Throttled sync stamps never live inside the repository.
+  const inside = join(repo, "sync-stamps")
+  assert.equal(await stat(inside).then(() => true, () => false), false)
+  // Erroring edits are ignored.
+  scheduled.length = 0
+  const errorEvent = { ...event, error: "edit failed" }
+  assert.deepEqual(contextForEvent(errorEvent, { spawnInit: (r) => scheduled.push(r), stampDir: join(root, "stamps2") }), {})
+  assert.deepEqual(scheduled, [])
+  // Edits to ignored paths (.git/.codegraph/.gemini/node_modules) or outside a Git repo are ignored.
+  for (const ignored of [".git/HEAD", ".codegraph/x", ".gemini/x", "node_modules/x/y.js"]) {
+    assert.equal(extractEditedRoot({ ...event, toolCall: { args: { Path: join(repo, ignored) } } }), null, ignored)
+  }
+  assert.equal(extractEditedRoot({ ...event, cwd: root, toolCall: { args: { Path: join(root, "not-git.js") } } }), null)
+  // Relative edit path resolves against cwd.
+  assert.equal(extractEditedRoot({ hookEventName: "PostToolUse", cwd: repo, toolCall: { args: { Path: "src/sample.js" } } }), repo)
+  // Live init lock blocks sync.
+  const lock = join(repo, ".codegraph", ".opencode-codegraph-auto.init.lock")
+  await mkdir(lock, { recursive: true })
+  await writeFile(join(lock, "owner.json"), JSON.stringify({ pid: process.pid }))
+  assert.equal(canScheduleSync(repo), false)
+  scheduled.length = 0
+  assert.deepEqual(contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: join(root, "stamps3"), now: 5_000_000 }), {})
+  assert.deepEqual(scheduled, [])
+  // Disabled hook init switch also disables post-tool sync.
+  await rm(lock, { recursive: true, force: true })
+  const before = process.env.CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT
+  process.env.CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT = "1"
+  try {
+    assert.deepEqual(contextForEvent(event, { spawnInit: (r) => scheduled.push(r), stampDir: join(root, "stamps4"), now: 6_000_000 }), {})
+    assert.deepEqual(scheduled, [])
+  } finally {
+    if (before === undefined) delete process.env.CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT
+    else process.env.CODEGRAPH_BRIDGE_DISABLE_HOOK_INIT = before
+  }
+  // runHook outputs strict {} for PostToolUse.
+  let out = ""
+  await runHook(Readable.from([JSON.stringify(event)]), { write: (value) => { out += value } }, { scheduleInit: false })
+  assert.equal(out.trim(), "{}")
 }))

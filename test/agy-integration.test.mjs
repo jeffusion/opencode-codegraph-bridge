@@ -61,19 +61,35 @@ test("全局多项目 MCP：非 Git 目录即时就绪，projectPath 跨项目�
   const client = start(plain)
   try {
     await initialize(client, plain)
-    // Not indexed yet: guidance, not a hard error.
+    // Cold-start query on a non-indexed project: the gate holds the request,
+    // schedules background indexing, and returns a retryable message.
     const before = await explore(client, "CodexBridgeInitialSymbol", root)
     assert.notEqual(before.isError, true)
     assert.ok(!before.text.includes("CODEX_BEFORE_65C1"))
-    const init = await execute(process.execPath, [cli, "init", "--host", "agy", "--project", root], { cwd: plain, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }, timeout: 180_000 })
-    assert.equal(init.stdout.trim(), "")
+    assert.match(before.text, /still initializing/)
+    assert.match(before.text, /retry CodeGraph later in this session/)
+    // Background indexing (started by the gate) publishes the index; the same
+    // MCP connection then serves real results without restarting.
+    await ready(root, client)
     const indexed = await explore(client, "CodexBridgeInitialSymbol", root)
     assert.notEqual(indexed.isError, true)
     assert.ok(indexed.text.includes("sample.js") && indexed.text.includes("CODEX_BEFORE_65C1"), indexed.text.slice(0, 400))
+    // Incremental sync from an explicit init keeps the same connection fresh.
     await writeFile(join(root, "sample.js"), 'export function AgyBridgeSyncedSymbol() { return "AGY_SYNCED_94F2" }\n', { flag: "a" })
-    await execute(process.execPath, [cli, "init", "--host", "agy", "--project", root], { cwd: plain, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }, timeout: 120_000 })
+    const init = await execute(process.execPath, [cli, "init", "--host", "agy", "--project", root], { cwd: plain, env: { ...process.env, CODEGRAPH_NO_DOWNLOAD: "1" }, timeout: 120_000 })
+    assert.equal(init.stdout.trim(), "")
     const synced = await explore(client, "AgyBridgeSyncedSymbol", root)
     assert.ok(synced.text.includes("sample.js") && synced.text.includes("AGY_SYNCED_94F2"), synced.text.slice(0, 400))
+    // Unsafe data directory (symlink) is reported, not followed or crashed.
+    const badRepo = await repository(join(tmp, "bad-repo"))
+    const outside = join(tmp, "outside-data")
+    await mkdir(outside)
+    const { symlink } = await import("node:fs/promises")
+    await symlink(outside, join(badRepo, ".codegraph"))
+    const bad = await explore(client, "CodexBridgeInitialSymbol", badRepo)
+    assert.notEqual(bad.isError, true)
+    assert.match(bad.text, /automatic initialization failed/)
+    assert.match(bad.text, /符号链接|symlink/)
     const owned = (await descendants(client.child.pid)).map((row) => row.pid)
     assert.ok(owned.length >= 2, "must observe real launcher")
     await shutdown(client, "EOF", owned, root)

@@ -54,3 +54,37 @@ export function createIndexingGate(root, state, output, recover, start) {
     } })}\n`)
   })
 }
+
+/**
+ * Multi-project gate for hosts that share one MCP server across workspaces.
+ * Each tool call routes by `projectPath`: untracked or invalid targets pass
+ * through, while cold-starting or unhealthy projects receive a local text
+ * result without touching the shared upstream session.
+ * @param {{ write: (text: string) => unknown }} output
+ * @param {(projectPath: unknown) => string | null} resolveTarget
+ * @param {(root: string) => Promise<{ action: "forward" } | { action: "initializing" } | { action: "fail", message: string }>} checkProject
+ */
+export function createMultiProjectIndexingGate(output, resolveTarget, checkProject) {
+  return lineStream(async (line, stream) => {
+    let request
+    try { request = JSON.parse(line) } catch { stream.push(`${line}\n`); return }
+    const managed = request?.jsonrpc === "2.0" && request.method === "tools/call" &&
+      (typeof request.id === "string" || Number.isInteger(request.id)) && tools.has(request.params?.name)
+    if (!managed) { stream.push(`${line}\n`); return }
+    const root = resolveTarget(request.params?.arguments?.projectPath)
+    if (!root) { stream.push(`${line}\n`); return }
+    let decision
+    try {
+      decision = await checkProject(root)
+    } catch (error) {
+      decision = { action: "fail", message: error instanceof Error ? error.message : String(error) }
+    }
+    if (decision?.action === "forward") { stream.push(`${line}\n`); return }
+    const text = decision?.action === "fail"
+      ? `CodeGraph automatic initialization failed for ${root}: ${decision.message}. Use built-in file-reading and search tools for now; fix the initialization failure before retrying.`
+      : `CodeGraph is still initializing ${root} in the background. Index readiness has not been confirmed yet. Use built-in file-reading and search tools for now, then retry CodeGraph later in this session. No manual codegraph init or MCP restart is needed.`
+    output.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {
+      content: [{ type: "text", text }],
+    } })}\n`)
+  })
+}
