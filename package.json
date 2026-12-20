@@ -1,6 +1,6 @@
 {
   "name": "opencode-codegraph-bridge",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "CodeGraph Bridge for OpenCode, Codex and Antigravity: automatic setup, background indexing and session guidance",
   "license": "MIT",
   "repository": {
